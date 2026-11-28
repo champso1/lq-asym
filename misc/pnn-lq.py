@@ -558,6 +558,71 @@ def test_to_full_scale(w_full, w_test):
     return w_full.sum() / w_test.sum()
 
 
+def weighted_hist(values, weights, bin_edges):
+    """Per-bin raw MC counts, sum of weights, and sum of squared weights."""
+    n,_     = np.histogram(values, bins=bin_edges)
+    sumw,_  = np.histogram(values, bins=bin_edges, weights=weights)
+    sumw2,_ = np.histogram(values, bins=bin_edges, weights=weights.astype(np.float64)**2)
+    return n, sumw, sumw2
+
+
+def to_root_hist(name, sumw, sumw2, bin_edges, n_entries):
+    """
+    TH1D whose bin errors are sqrt(sum w^2), as needed for weighted MC.
+    Writing a plain (counts, edges) tuple with uproot instead sets the errors
+    to sqrt(counts), which TRExFitter would then use for the MC-stat gammas.
+    """
+    pad = lambda a: np.concatenate([[0.0], a, [0.0]]).astype(np.float64)  # under/overflow
+    edges = np.asarray(bin_edges, dtype=np.float64)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    xaxis = uproot.writing.identify.to_TAxis("xaxis", "", len(edges) - 1, edges[0], edges[-1], fXbins=edges)
+    return uproot.writing.identify.to_TH1x(
+        fName    = name,
+        fTitle   = name,
+        data     = pad(sumw),
+        fEntries = float(n_entries),
+        fTsumw   = float(np.sum(sumw)),
+        fTsumw2  = float(np.sum(sumw2)),
+        fTsumwx  = float(np.sum(sumw * centers)),
+        fTsumwx2 = float(np.sum(sumw * centers**2)),
+        fSumw2   = pad(sumw2),
+        fXaxis   = xaxis,
+    )
+
+
+def format_sr_bin_comparison(m, rows, ibin, bin_edges):
+    """
+    Yields in one SR bin from the test split, before and after the test->full scaling.
+    rows: (name, n_mc, sumw, sumw2, scale), with the per-bin arrays from weighted_hist
+    on the UNSCALED test events. Scaling multiplies sumw by k and sumw2 by k^2, so the
+    relative stat uncertainty of each sample should be identical before and after.
+    """
+    ibin = ibin % (len(bin_edges) - 1)
+    header = (f"{'sample':>10}  {'nMC':>5}  {'unscaled':>10}  {'± stat':>9}  {'rel unc':>8}  "
+              f"{'k':>6}  {'scaled':>10}  {'± stat':>9}  {'rel unc':>8}")
+    lines = [f"m={m} GeV, SR bin [{bin_edges[ibin]:.1f}, {bin_edges[ibin+1]:.1f}]", header, "-" * len(header)]
+
+    def line(name, n, w, w2, k_str, ws, ws2):
+        rel   = f"{np.sqrt(w2)/abs(w):8.1%}"   if w  != 0 else f"{'-':>8}"
+        rel_s = f"{np.sqrt(ws2)/abs(ws):8.1%}" if ws != 0 else f"{'-':>8}"
+        return (f"{name:>10}  {n:5d}  {w:10.4f}  {np.sqrt(w2):9.4f}  {rel}  "
+                f"{k_str:>6}  {ws:10.4f}  {np.sqrt(ws2):9.4f}  {rel_s}")
+
+    tot_n, tot_w, tot_w2, tot_ws, tot_ws2 = 0, 0.0, 0.0, 0.0, 0.0
+    for name, n, w, w2, k in rows:
+        n, w, w2 = n[ibin], w[ibin], w2[ibin]
+        if n == 0:
+            continue
+        lines.append(line(name, n, w, w2, f"{k:.2f}", k * w, k**2 * w2))
+        if name == "Signal":
+            lines.append("-" * len(header))
+        else:
+            tot_n += n; tot_w += w; tot_w2 += w2; tot_ws += k * w; tot_ws2 += k**2 * w2
+    lines.append("-" * len(header))
+    lines.append(line("Bkg total", tot_n, tot_w, tot_w2, "-", tot_ws, tot_ws2))
+    return "\n".join(lines)
+
+
 def compute_conf_matrix(y_true, y_prob, threshold):
     y_pred = (y_prob >= threshold).astype(int)
     cm = confusion_matrix(y_true, y_pred)
@@ -1076,7 +1141,9 @@ os.makedirs("pnn_xgb/trex_inputs", exist_ok=True)
 X_bkg_test_raw = X_test_raw   # X_test_raw is already pure background
  
 trex_results = {}
- 
+sr_bin_comparisons = []
+comparison_bin = -1   # SR bin shown in the scaled/unscaled comparison table (-1 = top bin, 0.9-1.0)
+
 for m in sorted(signal_by_mass.keys()):
     # Signal events whose TRUE mass == m
     X_sig_m    = X_test_combined[(y_test == 1) & (np.abs(m_test - m) < 1.0)]
@@ -1125,10 +1192,12 @@ for m in sorted(signal_by_mass.keys()):
     # Save sig_prob arrays as histograms.
     # Only test-split events are used (the model never saw them), and each
     # histogram is scaled up so its integral matches the full-sample yield.
+    # Bin errors are sqrt(sum w^2); scaling by k multiplies sum w by k and sum w^2 by k^2.
     n_bins = 10
     bin_edges = np.linspace(0.0, 1.0, n_bins+1)
     sig_scale = test_to_full_scale(w_sig_full_bymass[m], w_sig_m)
-    sig_scaled,_ = np.histogram(p_sig, bins=bin_edges, weights=w_sig_m * sig_scale)
+    sig_n, sig_w, sig_w2 = weighted_hist(p_sig, w_sig_m, bin_edges)
+    comparison_rows = [("Signal", sig_n, sig_w, sig_w2, sig_scale)]
 
     # per-sample background test histograms; total Background is their sum
     bkg_ind_hists = {}
@@ -1137,16 +1206,21 @@ for m in sorted(signal_by_mass.keys()):
         bkg_scale = test_to_full_scale(w_bkg_raw_dict[bkg_name], wb_test_raw[test_mask])
         if len(w_bkg_raw_dict[bkg_name]) > 0 and test_mask.sum() == 0:
             print(f"  WARNING: {bkg_name} has {len(w_bkg_raw_dict[bkg_name])} events but none in the test split; histogram will be empty")
-        bkg_ind_hists[bkg_name],_ = np.histogram(p_bkg[test_mask], bins=bin_edges,
-                                                 weights=wb_test_raw[test_mask] * bkg_scale)
-    bkg_scaled = np.sum(list(bkg_ind_hists.values()), axis=0)
+        bkg_n, bkg_w, bkg_w2 = weighted_hist(p_bkg[test_mask], wb_test_raw[test_mask], bin_edges)
+        bkg_ind_hists[bkg_name] = (bkg_n, bkg_scale * bkg_w, bkg_scale**2 * bkg_w2)
+        comparison_rows.append((bkg_name, bkg_n, bkg_w, bkg_w2, bkg_scale))
+    bkg_n_tot  = np.sum([n  for n, _, _  in bkg_ind_hists.values()], axis=0)
+    bkg_w_tot  = np.sum([w  for _, w, _  in bkg_ind_hists.values()], axis=0)
+    bkg_w2_tot = np.sum([w2 for _, _, w2 in bkg_ind_hists.values()], axis=0)
 
     with uproot.recreate(f"pnn_xgb/trex_inputs/hist_m{m}.root") as f:
-        f["Signal"] = (sig_scaled, bin_edges)
-        f["Background"] = (bkg_scaled, bin_edges)
-        for bkg_name, bkg_ind_scaled in bkg_ind_hists.items():
-            f[bkg_name] = (bkg_ind_scaled, bin_edges)
-        
+        f["Signal"] = to_root_hist("Signal", sig_scale * sig_w, sig_scale**2 * sig_w2, bin_edges, sig_n.sum())
+        f["Background"] = to_root_hist("Background", bkg_w_tot, bkg_w2_tot, bin_edges, bkg_n_tot.sum())
+        for bkg_name, (bkg_n, bkg_w, bkg_w2) in bkg_ind_hists.items():
+            f[bkg_name] = to_root_hist(bkg_name, bkg_w, bkg_w2, bin_edges, bkg_n.sum())
+
+    sr_bin_comparisons.append(format_sr_bin_comparison(m, comparison_rows, comparison_bin, bin_edges))
+
  
 # ── 10. Summary table ─────────────────────────────────────────────────────────
  
@@ -1158,6 +1232,14 @@ for m in sorted(trex_results):
           f"{r['s_sqrt_b']:6.2f}  {r['sig_eff']:.4f}  {r['bkg_rej']:.4f}")
  
 print("\nDone. Sig_prob arrays saved to pnn_xgb/trex_inputs/ for TRExFitter.")
+
+# kept out of trex_inputs/, since run-trexfitter.py treats every file there as a mass point
+print("\n\n── SR bin: test-split yields before and after scaling ───────────────")
+comparison_text = "\n\n".join(sr_bin_comparisons)
+print(comparison_text)
+with open("pnn_xgb/sr_bin_comparison.txt", "w") as f:
+    f.write(comparison_text + "\n")
+print("\nSaved SR bin comparison → pnn_xgb/sr_bin_comparison.txt")
 
 
 # ── 11. SHAP feature importance (top 10) ──────────────────────────────────────
